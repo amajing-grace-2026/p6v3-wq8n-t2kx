@@ -99,24 +99,44 @@
 
   // ---------- GPS & alamat ----------
   var loc = null, addr = null, geoAt = null;
-  var geoBusy = false, geoLastTry = 0, watchId = null, gpsErr = '';
+  var geoBusy = false, geoLastTry = 0, geoTimer = null, watchId = null, gpsErr = '', gpsFixing = false;
+  var GEO_OPT = { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 };
 
+  function onPos(p) {
+    var n = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, t: Date.now() };
+    // Posisi yang jauh lebih kasar dari sebelumnya (mis. dari jaringan) tidak menimpa posisi GPS yang baru & akurat
+    if (loc && n.acc > loc.acc * 3 && Date.now() - loc.t < 30000 && distM(loc, n) < n.acc) return;
+    loc = n; gpsErr = '';
+    maybeGeocode(); maybeMap(); updateChip();
+  }
+  function onPosErr(e) {
+    gpsErr = e.code === 1 ? 'Izin lokasi ditolak' : 'GPS belum dapat sinyal';
+    updateChip();
+  }
   function startGps() {
     if (!S.gps || watchId !== null) return updateChip();
     if (!navigator.geolocation) { gpsErr = 'GPS tidak didukung'; return updateChip(); }
     gpsErr = '';
-    watchId = navigator.geolocation.watchPosition(function (p) {
-      loc = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy };
-      gpsErr = ''; maybeGeocode(); maybeMap(); updateChip();
-    }, function (e) {
-      gpsErr = e.code === 1 ? 'Izin lokasi ditolak' : 'GPS belum dapat sinyal';
-      updateChip();
-    }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 });
+    watchId = navigator.geolocation.watchPosition(onPos, onPosErr, GEO_OPT);
+    freshFix();
     updateChip();
   }
   function stopGps() {
     if (watchId !== null) navigator.geolocation.clearWatch(watchId);
     watchId = null; updateChip();
+  }
+  // Pelacakan dihidupkan ulang (Android sering menghentikannya saat aplikasi di latar belakang)
+  function restartGps() { if (!S.gps) return; stopGps(); startGps(); }
+  // Minta posisi baru sekarang (bukan posisi lama dari cache). Selesai paling lama dalam `ms`.
+  function freshFix(ms) {
+    return new Promise(function (res) {
+      if (!S.gps || !navigator.geolocation) return res();
+      var done = false, fin = function () { if (!done) { done = true; gpsFixing = false; updateChip(); res(); } };
+      gpsFixing = true; updateChip();
+      navigator.geolocation.getCurrentPosition(function (p) { onPos(p); fin(); }, function (e) { onPosErr(e); fin(); },
+        { enableHighAccuracy: true, maximumAge: 0, timeout: ms || 15000 });
+      setTimeout(fin, (ms || 15000) + 200);
+    });
   }
 
   function distM(a, b) {
@@ -127,17 +147,39 @@
     return 2 * R * Math.asin(Math.sqrt(h));
   }
 
+  // Perlu cari alamat lagi? (pindah ≥ 15 m, atau posisi sekarang jauh lebih akurat dari saat alamat dicari)
+  function geoNeeded() {
+    if (!loc) return false;
+    if (!geoAt) return true;
+    var d = distM(geoAt, loc);
+    return d >= 15 || (geoAt.acc > 60 && loc.acc < geoAt.acc / 2);
+  }
+  var geoWaiters = [];
   function maybeGeocode() {
-    if (!loc || geoBusy) return;
-    if (geoAt && distM(geoAt, loc) < 35) return;
-    if (Date.now() - geoLastTry < 4000) return;
+    if (!geoNeeded()) return Promise.resolve();
+    if (geoBusy) return new Promise(function (r) { geoWaiters.push(r); });
+    var wait = 1100 - (Date.now() - geoLastTry);          // batas Nominatim: ±1 permintaan per detik
+    if (wait > 0) {
+      clearTimeout(geoTimer); geoTimer = setTimeout(maybeGeocode, wait);   // dicoba lagi, tidak dilewati
+      return new Promise(function (r) { geoWaiters.push(r); });
+    }
     geoBusy = true; geoLastTry = Date.now();
-    var at = { lat: loc.lat, lng: loc.lng };
-    nominatim(at).catch(function () { return bigdatacloud(at); }).then(function (a) {
+    var at = { lat: loc.lat, lng: loc.lng, acc: loc.acc };
+    return nominatim(at).catch(function () { return bigdatacloud(at); }).then(function (a) {
       addr = a; geoAt = at;
     }).catch(function () { /* offline: koordinat saja */ }).then(function () {
       geoBusy = false; updateChip();
+      var w = geoWaiters; geoWaiters = []; w.forEach(function (r) { r(); });
+      if (geoNeeded()) return maybeGeocode();             // posisi berubah lagi selama menunggu
     });
+  }
+  // Untuk foto: pastikan posisi & alamat terbaru, tapi jangan menunggu lebih dari `ms`
+  function ensureFreshLocation(ms) {
+    if (!S.gps) return Promise.resolve();
+    var timeout = new Promise(function (r) { setTimeout(r, ms); });
+    var stale = !loc || Date.now() - loc.t > 10000;
+    var job = (stale ? freshFix(ms - 300) : Promise.resolve()).then(function () { return maybeGeocode(); });
+    return Promise.race([job, timeout]);
   }
 
   function fetchJson(url) {
@@ -191,9 +233,13 @@
     if (!S.gps) { dot.className = 'dot'; t.textContent = 'Lokasi tidak ditampilkan'; return; }
     if (gpsErr && !loc) { dot.className = 'dot bad'; t.textContent = gpsErr; return; }
     if (!loc) { dot.className = 'dot wait'; t.textContent = 'Mencari lokasi…'; return; }
-    dot.className = loc.acc <= 50 ? 'dot ok' : 'dot wait';
+    dot.className = gpsFixing ? 'dot wait' : loc.acc <= 50 ? 'dot ok' : loc.acc > 500 ? 'dot bad' : 'dot wait';
+    if (loc.acc > 500 && !gpsFixing) {
+      t.textContent = 'Lokasi kurang akurat (±' + (loc.acc >= 1000 ? (loc.acc / 1000).toFixed(1) + ' km' : Math.round(loc.acc) + ' m') + ') — ketuk untuk perbarui';
+      return;
+    }
     var txt = addressText(addr, S.level === 'kota' ? 'kota' : 'umum');
-    t.textContent = '±' + Math.round(loc.acc) + ' m' + (txt ? ' · ' + txt : geoBusy ? ' · mencari alamat…' : '');
+    t.textContent = (gpsFixing ? 'Memperbarui… ' : '') + '±' + Math.round(loc.acc) + ' m' + (txt ? ' · ' + txt : geoBusy ? ' · mencari alamat…' : '');
   }
 
   // ---------- Peta mini (ubin OpenStreetMap) ----------
@@ -398,15 +444,22 @@
     drawStamp(g, w, h, d, rotIns(ins, r));
     g.restore();
   }
-  // Seberapa jauh bar atas & tombol bawah/samping menutupi layar kamera (piksel CSS)
-  function screenInsets() {
+  // Seberapa jauh bar atas & tombol bawah/samping menutupi bingkai foto (piksel CSS). fr = bingkai dalam piksel CSS
+  function screenInsets(fr) {
     var v = view.getBoundingClientRect(), i = { t: 0, r: 0, b: 0, l: 0 };
+    var top = v.top + fr.y, bottom = top + fr.h, right = v.left + fr.x + fr.w;
     var tb = document.querySelector('.topbar').getBoundingClientRect();
     var bb = document.querySelector('.bottombar').getBoundingClientRect();
-    i.t = Math.max(0, tb.bottom - v.top);
-    if (bb.width < v.width / 2) i.r = Math.max(0, v.right - bb.left);   // tombol di samping (landscape)
-    else i.b = Math.max(0, v.bottom - bb.top);
+    i.t = Math.max(0, tb.bottom - top);
+    if (bb.width < v.width / 2) i.r = Math.max(0, right - bb.left);   // tombol di samping (landscape)
+    else i.b = Math.max(0, bottom - bb.top);
     return i;
+  }
+  // Bingkai foto: 9:16 saat layar tegak, 16:9 saat layar mendatar — sebesar mungkin, di tengah layar
+  function frameRect(cw, ch) {
+    var ar = ch >= cw ? 9 / 16 : 16 / 9, w = cw, h = w / ar;
+    if (h > ch) { h = ch; w = h * ar; }
+    return { x: (cw - w) / 2, y: (ch - h) / 2, w: w, h: h };
   }
   var scaleIns = function (i, k) { return { t: i.t * k, r: i.r * k, b: i.b * k, l: i.l * k }; };
 
@@ -419,15 +472,22 @@
     vctx.fillStyle = '#000'; vctx.fillRect(0, 0, cw, ch);
     var vw = video.videoWidth, vh = video.videoHeight;
     if (vw && vh) {
-      // Layar penuh: video menutupi seluruh layar (dipotong di tepi), foto = yang terlihat
-      var sc = Math.max(cw / vw, ch / vh), sw = cw / sc, sh = ch / sc, sx = (vw - sw) / 2, sy = (vh - sh) / 2;
-      var insCss = screenInsets();
-      viewInfo = { sx: sx, sy: sy, sw: sw, sh: sh, ins: scaleIns(insCss, dpr / sc) };
+      // Video mengisi bingkai 9:16 / 16:9 penuh; bagian video di luar bingkai digelapkan (tidak ikut di foto)
+      var fr = frameRect(cw, ch);
+      var sc = Math.max(fr.w / vw, fr.h / vh), dw = vw * sc, dh = vh * sc;
+      var dx = fr.x + (fr.w - dw) / 2, dy = fr.y + (fr.h - dh) / 2;
+      var insCss = screenInsets({ x: fr.x / dpr, y: fr.y / dpr, w: fr.w / dpr, h: fr.h / dpr });
+      viewInfo = { sx: (fr.x - dx) / sc, sy: (fr.y - dy) / sc, sw: fr.w / sc, sh: fr.h / sc, ins: scaleIns(insCss, dpr / sc) };
       vctx.save();
       if (facing === 'user') { vctx.translate(cw, 0); vctx.scale(-1, 1); }
-      vctx.drawImage(video, sx, sy, sw, sh, 0, 0, cw, ch);
+      vctx.drawImage(video, dx, dy, dw, dh);
       vctx.restore();
-      drawStampRotated(vctx, cw, ch, stampData(new Date(), false), stampRot(), scaleIns(insCss, dpr));
+      vctx.fillStyle = 'rgba(0,0,0,.62)';
+      vctx.fillRect(0, 0, cw, fr.y); vctx.fillRect(0, fr.y + fr.h, cw, ch - fr.y - fr.h);
+      vctx.fillRect(0, fr.y, fr.x, fr.h); vctx.fillRect(fr.x + fr.w, fr.y, cw - fr.x - fr.w, fr.h);
+      vctx.save(); vctx.translate(fr.x, fr.y); vctx.beginPath(); vctx.rect(0, 0, fr.w, fr.h); vctx.clip();
+      drawStampRotated(vctx, fr.w, fr.h, stampData(new Date(), false), stampRot(), scaleIns(insCss, dpr));
+      vctx.restore();
     }
     requestAnimationFrame(loop);
   }
@@ -439,14 +499,18 @@
     if (!vw) return;
     enableMotion();
     var now = new Date(), r = stampRot(), side = r === 90 || r === 270;
-    // 1) bingkai persis seperti yang terlihat di layar penuh (selfie = cermin)
+    // 1) isi bingkai persis seperti di layar (selfie = cermin), ukuran pas 9:16 / 16:9 (maks 1080×1920)
     var vi = viewInfo || { sx: 0, sy: 0, sw: vw, sh: vh, ins: { t: 0, r: 0, b: 0, l: 0 } };
-    var sx = vi.sx, sy = vi.sy;
-    vw = Math.round(vi.sw); vh = Math.round(vi.sh);
+    var tall = vi.sh >= vi.sw, shortSide = Math.min(1080, Math.round(Math.min(vi.sw, vi.sh)));
+    shortSide -= shortSide % 9;                                   // supaya sisi panjang bulat persis 16/9
+    var longSide = shortSide * 16 / 9;
+    var srcX = vi.sx, srcY = vi.sy, srcW = vi.sw, srcH = vi.sh;
+    vw = tall ? shortSide : longSide; vh = tall ? longSide : shortSide;
+    var insPx = scaleIns(vi.ins, vw / srcW);
     var f = document.createElement('canvas'); f.width = vw; f.height = vh;
     var fg = f.getContext('2d');
     if (facing === 'user') { fg.translate(vw, 0); fg.scale(-1, 1); }
-    fg.drawImage(video, sx, sy, vw, vh, 0, 0, vw, vh);
+    fg.drawImage(video, srcX, srcY, srcW, srcH, 0, 0, vw, vh);
     // 2) putar mengikuti arah HP sehingga foto landscape benar-benar landscape
     var ow = side ? vh : vw, oh = side ? vw : vh;
     var c = document.createElement('canvas'); c.width = ow; c.height = oh;
@@ -455,13 +519,20 @@
     if (facing === 'user' && !S.mirror) { g.translate(ow, 0); g.scale(-1, 1); }   // selfie tidak dicermin
     g.translate(ow / 2, oh / 2); g.rotate(-r * Math.PI / 180); g.drawImage(f, -vw / 2, -vh / 2);
     g.restore();
-    // 3) cap waktu tegak di foto akhir
-    lastData = stampData(now, true); lastTime = now;
-    lastData.maps = S.gps && S.coords && loc ? 'https://maps.google.com/?q=' + loc.lat.toFixed(6) + ',' + loc.lng.toFixed(6) : '';
-    var shotData = lastData, shotTime = now;
-    drawStamp(g, ow, oh, lastData, rotIns(vi.ins, r));
     $('flash').classList.add('on'); setTimeout(function () { $('flash').classList.remove('on'); }, 60);
     if (navigator.vibrate) navigator.vibrate(30);
+    // 3) cap waktu tegak di foto akhir — lokasi & alamat dipastikan terbaru dulu (maks 3 detik)
+    var stale = S.gps && (!loc || Date.now() - loc.t > 10000 || geoNeeded());
+    if (stale) camToast('Memperbarui lokasi…');
+    ensureFreshLocation(3000).then(function () {
+      if (stale) camToast('');
+      finishShot(c, g, ow, oh, now, rotIns(insPx, r));
+    });
+  }
+  function finishShot(c, g, ow, oh, now, ins) {
+    var shotData = stampData(now, true), shotTime = now;
+    shotData.maps = S.gps && S.coords && loc ? 'https://maps.google.com/?q=' + loc.lat.toFixed(6) + ',' + loc.lng.toFixed(6) : '';
+    drawStamp(g, ow, oh, shotData, ins);
     c.toBlob(function (b) {
       if (!b) return camToast('Gagal membuat foto.');
       setLast(b, shotTime, shotData, true);
@@ -692,7 +763,12 @@
 
   function openSheet(on) { $('sheetBg').hidden = !on; }
   $('btnSettings').addEventListener('click', function () { openSheet(true); });
-  $('gpsChip').addEventListener('click', function () { openSheet(true); });
+  // Ketuk chip lokasi = perbarui lokasi & alamat sekarang
+  $('gpsChip').addEventListener('click', function () {
+    if (!S.gps) return openSheet(true);
+    if (watchId === null) startGps();
+    freshFix().then(function () { geoAt = null; return maybeGeocode(); });
+  });
   $('btnClose').addEventListener('click', function () { openSheet(false); });
   $('sheetBg').addEventListener('click', function (e) { if (e.target === $('sheetBg')) openSheet(false); });
 
@@ -724,7 +800,7 @@
   document.addEventListener('visibilitychange', function () {
     if (!running) return;
     if (document.hidden) { if (stream) stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
-    else startCamera().catch(cameraError);
+    else { startCamera().catch(cameraError); restartGps(); }
   });
 
   // Izin kamera cukup sekali: setelah pernah berhasil, layar awal dilewati dan kamera langsung dibuka.
