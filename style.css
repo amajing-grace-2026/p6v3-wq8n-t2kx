@@ -184,9 +184,9 @@ body:not(.start-open) .installbar { display: none; }
 }
 
 /* Tombol foto lebih ke dalam (lebih nyaman dijangkau jempol, tidak mepet tepi layar) */
-.bottombar { padding: 14px 36px calc(env(safe-area-inset-bottom) + 52px); justify-content: space-evenly; }
+.bottombar { padding: 14px 36px calc(env(safe-area-inset-bottom) + 82px); justify-content: space-evenly; }
 .shutter { width: 80px; height: 80px; }
-.cam-toast { bottom: calc(env(safe-area-inset-bottom) + 160px); }
+.cam-toast { bottom: calc(env(safe-area-inset-bottom) + 190px); }
 @media (orientation: landscape) and (max-height: 560px) {
   .bottombar { width: calc(env(safe-area-inset-right) + 136px); padding: 28px calc(env(safe-area-inset-right) + 40px) 28px 16px; }
   .cam-toast { bottom: 20px; }
